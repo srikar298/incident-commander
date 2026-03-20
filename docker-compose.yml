@@ -1,0 +1,185 @@
+# ============================================
+# Incident Commander — Docker Compose
+# ============================================
+# DevOps Maturity Signals:
+# 1. Custom defined isolated networks.
+# 2. Resource limits (CPU/Mem bounds) to prevent noisy neighbors.
+# 3. Log rotation limits to prevent disk exhaustion.
+# 4. Strict healthcheck dependencies.
+
+version: '3.8'
+
+# ── Networks for Isolation ──
+networks:
+  ic_backend_net:
+    driver: bridge
+  ic_frontend_net:
+    driver: bridge
+
+# ── Logging Defaults (DRY) ──
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # ── PostgreSQL ──
+  postgres:
+    image: postgres:16-alpine
+    container_name: ic-postgres
+    restart: unless-stopped
+    networks:
+      - ic_backend_net
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 512M
+    environment:
+      POSTGRES_USER: incident_commander
+      POSTGRES_PASSWORD: localdev_password_change_me
+      POSTGRES_DB: incident_commander
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U incident_commander"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis ──
+  redis:
+    image: redis:7-alpine
+    container_name: ic-redis
+    restart: unless-stopped
+    networks:
+      - ic_backend_net
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+
+  # ── Backend (Go) ──
+  server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: development
+    container_name: ic-server
+    restart: unless-stopped
+    networks:
+      - ic_backend_net
+      - ic_frontend_net
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 512M
+    ports:
+      - "8080:8080"
+      - "9090:9090"  # Metrics
+    environment:
+      APP_ENV: development
+      APP_PORT: 8080
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: incident_commander
+      DB_PASSWORD: localdev_password_change_me
+      DB_NAME: incident_commander
+      DB_SSL_MODE: disable
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      JWT_SECRET: docker-dev-secret-not-for-production
+    volumes:
+      - .:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ── Frontend (React) ──
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      target: development
+    container_name: ic-web
+    restart: unless-stopped
+    networks:
+      - ic_frontend_net
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G  # Vite/Node needs more overhead during dev
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_API_URL: http://localhost:8080
+      VITE_WS_URL: ws://localhost:8080
+    volumes:
+      - ./web:/app
+      - /app/node_modules
+    depends_on:
+      - server
+
+  # ── Prometheus (Monitoring) ──
+  prometheus:
+    image: prom/prometheus:v2.50.0
+    container_name: ic-prometheus
+    restart: unless-stopped
+    networks:
+      - ic_backend_net
+    logging: *default-logging
+    ports:
+      - "9091:9090"
+    volumes:
+      - ./infra/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    profiles:
+      - monitoring
+
+  # ── Grafana (Dashboards) ──
+  grafana:
+    image: grafana/grafana:10.3.1
+    container_name: ic-grafana
+    restart: unless-stopped
+    networks:
+      - ic_backend_net
+    logging: *default-logging
+    ports:
+      - "3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./infra/monitoring/grafana-dashboards:/etc/grafana/provisioning/dashboards
+    profiles:
+      - monitoring
+
+volumes:
+  postgres_data:
+  redis_data:
+  prometheus_data:
+  grafana_data:
